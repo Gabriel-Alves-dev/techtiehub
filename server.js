@@ -443,6 +443,7 @@ function briefFor(o, project, folder) {
     id: project.id, name: project.name, description: project.description, folder,
     model: agent?.model || '', effort: agent?.effort || '', permissionMode: project.permissionMode || '',
     mcpServers: o.mcpFor(project.id), // servidores MCP do hub para esta mesa (segredos abertos, só para o conector)
+    plugins: o.pluginsFor(project.id), // plugins do Claude Code: o conector clona o repositório
     env: o.varsFor(project.id), // variáveis do escritório (abertas, só para o conector)
     // todo agente sabe onde está: a secretária recebe a visão do escritório; os outros, a da sua mesa
     office: {
@@ -595,6 +596,41 @@ function mcpCreate(o, body) {
   }
   o.state.mcpServers.push(s);
   return s;
+}
+
+// Plugins só vêm de repositório https (o conector os executa nos PCs): sem espaços e sem opções de git no lugar da URL.
+const PLUGIN_REPO = /^https:\/\/(github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+?(\.git)?\/?$/i;
+
+function pluginsApi(res, o, id, method, body) {
+  const list = o.state.plugins;
+  if (!id && method === 'GET') return send(res, 200, list);
+  const p = id ? list.find((x) => x.id === id) : null;
+  if (id && !p) return send(res, 404, { error: 'plugin não encontrado' });
+  if (p && method === 'DELETE') {
+    list.splice(list.indexOf(p), 1);
+    o.save();
+    return send(res, 200, { ok: true });
+  }
+  if (!(method === 'POST' && !id) && !(method === 'PATCH' && p)) return send(res, 405, { error: 'método não permitido' });
+  const repo = String(body.repo ?? p?.repo ?? '').trim();
+  if (!PLUGIN_REPO.test(repo)) throw new HttpError(400, 'repositório: use a URL https do GitHub, GitLab ou Codeberg (https://github.com/dono/repo)');
+  const ref = String(body.ref ?? p?.ref ?? '').trim();
+  if (ref && !/^\w[\w./-]{0,80}$/.test(ref)) throw new HttpError(400, 'versão (branch ou tag) inválida');
+  const name = String(body.name ?? p?.name ?? '').trim().slice(0, 40) || repo.split('/').filter(Boolean).pop().replace(/\.git$/, '');
+  if (body.projects !== undefined && body.projects !== 'all' &&
+    !(Array.isArray(body.projects) && body.projects.every((pid) => o.state.projects.some((q) => q.id === pid)))) {
+    throw new HttpError(400, 'lista de mesas inválida');
+  }
+  if (list.some((x) => x !== p && x.repo.toLowerCase() === repo.toLowerCase() && (x.ref || '') === ref)) throw new HttpError(400, 'esse plugin já está na lista');
+  const target = p || { id: 'p' + token(6), createdAt: Date.now() };
+  Object.assign(target, {
+    name, repo, ref,
+    enabled: body.enabled === undefined ? target.enabled !== false : !!body.enabled,
+    projects: body.projects ?? target.projects ?? 'all',
+  });
+  if (!p) list.push(target);
+  o.save();
+  return send(res, p ? 200 : 201, target);
 }
 
 async function mcpApi(req, res, o, id, action, method, body) {
@@ -857,6 +893,7 @@ async function officeApi(req, res, url, o, user) {
 
   // ---------- Servidores MCP do escritório ----------
   if (resource === 'mcp') return mcpApi(req, res, o, id, action, method, body);
+  if (resource === 'plugins') return pluginsApi(res, o, id, method, body);
   if (resource === 'vars') return varsApi(res, o, id, method, body);
   if (resource === 'mcp-scan' && method === 'POST') {
     // procura no PC escolhido os MCPs que o Claude Code de lá já conhece

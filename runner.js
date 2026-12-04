@@ -10,6 +10,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const git = require('./git');
+const pluginsLocal = require('./plugins-local');
 
 let sdk;
 const loadSdk = async () => (sdk ??= await import('@anthropic-ai/claude-agent-sdk'));
@@ -164,6 +165,9 @@ class Runner {
     // MCPs do hub para esta mesa + as ferramentas do escritório, se for a secretária
     const mcp = { ...(project.mcpServers || {}) };
     if (project.office) mcp.escritorio = await this.officeTools(project);
+    // plugins do hub (clonados neste PC); um que falha vira aviso na conversa e o pedido segue
+    const { plugins, errors } = await pluginsLocal.ensure(project.plugins);
+    if (errors.length) this.push(project.id, 'system', `⚠️ Plugin não carregado — ${errors.join('; ')}`);
     let started = false, success = false;
     try {
       const q = query({
@@ -199,6 +203,7 @@ class Runner {
           allowDangerouslySkipPermissions: project.permissionMode === 'bypassPermissions',
           // servidores MCP configurados no hub para esta mesa (somam-se aos do Claude Code do PC)
           mcpServers: Object.keys(mcp).length ? mcp : undefined,
+          plugins: plugins.length ? plugins : undefined,
           // variáveis do escritório (webhooks, credenciais…) somadas às do PC
           env: Object.keys(project.env || {}).length ? { ...process.env, ...project.env } : undefined,
           abortController: run.abort,

@@ -2712,6 +2712,99 @@ const fromLines = (text, sep) => {
     }));
 };
 
+// ---------- Plugins do Claude Code (repositórios clonados no PC que roda o pedido) ----------
+const PLUGIN_CATALOG = [
+  { name: 'ponytail', repo: 'https://github.com/DietrichGebert/ponytail', author: 'DietrichGebert',
+    about: 'Faz o agente escrever menos código (modos lite, full e ultra). Leve: só regras e hooks em Node.',
+    note: 'Cria um registro por projeto em ~/.config/ponytail. O envio a webhook só acontece se você preencher um.' },
+  { name: 'ecc', repo: 'https://github.com/affaan-m/ECC', author: 'affaan-m',
+    about: 'Coleção grande: centenas de skills, ~100 comandos, e hooks de memória e sessão.',
+    note: 'Pesado: aumenta o contexto de toda conversa e os hooks gravam em ~/.claude. Prefira só nas mesas que usam.' },
+  { name: 'superpowers', repo: 'https://github.com/obra/superpowers', author: 'obra',
+    about: 'Método de trabalho para o agente: planejar, escrever testes antes e revisar.', note: 'Confira o repositório antes de ligar.' },
+];
+
+function openPluginsWindow() {
+  const win = openWindow('plugins', { w: 580, h: 620, cls: 'win-mcp' }, (win) => {
+    win.titleEl.textContent = '🧩 Plugins';
+  });
+  loadPlugins(win);
+}
+
+async function loadPlugins(win) {
+  win.plugins = await api('GET', '/api/plugins');
+  renderPlugins(win);
+}
+
+function renderPlugins(win) {
+  const list = win.plugins || [];
+  const have = (repo) => list.some((p) => p.repo.toLowerCase() === repo.toLowerCase());
+  win.body.innerHTML = `
+    <p class="muted">Plugins do Claude Code (skills, comandos e hooks) instalados aqui valem para as mesas escolhidas, em
+      <b>qualquer PC conectado</b>: o conector baixa o repositório sozinho, sem instalar nada à mão. Um plugin <b>executa código</b>
+      (hooks) nos PCs: ligue só os que você confia. Vale no próximo pedido de cada mesa.</p>
+    <div class="row"><button class="primary" data-act="add">+ Outro repositório</button></div>
+    <h3>Instalados</h3>
+    ${list.map((p) => `<div class="card mcp-card" data-id="${p.id}">
+      <div class="title"><i class="dot" style="background:${p.enabled ? 'var(--ok)' : 'var(--muted)'}"></i> ${esc(p.name)}
+        ${p.enabled ? '' : '<span class="muted">(desligado)</span>'}</div>
+      <div class="sub mono">${esc(p.repo)}${p.ref ? ' @ ' + esc(p.ref) : ''}</div>
+      <div class="sub">Mesas: ${p.projects === 'all' ? 'todas' : esc(p.projects.map(projectName).join(', ') || 'nenhuma')}</div>
+      <div class="row"><button data-act="edit">Editar</button><button data-act="toggle">${p.enabled ? 'Desligar' : 'Ligar'}</button>
+        <button class="danger" data-act="del">Remover</button></div>
+    </div>`).join('') || '<p class="muted">Nenhum plugin ainda.</p>'}
+    <h3>Sugestões</h3>
+    ${PLUGIN_CATALOG.filter((c) => !have(c.repo)).map((c, i) => `<div class="card" data-cat="${i}">
+      <div class="title">${esc(c.name)} <span class="muted">por ${esc(c.author)}</span></div>
+      <div class="sub">${esc(c.about)}</div><div class="sub">⚠️ ${esc(c.note)}</div>
+      <div class="row"><button data-act="cat">Adicionar…</button></div>
+    </div>`).join('') || '<p class="muted">Todas as sugestões já foram adicionadas.</p>'}`;
+
+  win.body.querySelector('[data-act=add]').onclick = () => openPluginDialog(win);
+  win.body.querySelectorAll('.mcp-card').forEach((card) => {
+    const p = list.find((x) => x.id === card.dataset.id);
+    card.querySelector('[data-act=edit]').onclick = () => openPluginDialog(win, p);
+    card.querySelector('[data-act=toggle]').onclick = async () => { await api('PATCH', `/api/plugins/${p.id}`, { enabled: !p.enabled }); loadPlugins(win); };
+    card.querySelector('[data-act=del]').onclick = async () => {
+      if (!confirm(`Remover o plugin "${p.name}"?`)) return;
+      await api('DELETE', `/api/plugins/${p.id}`);
+      loadPlugins(win);
+    };
+  });
+  const open = PLUGIN_CATALOG.filter((c) => !have(c.repo));
+  win.body.querySelectorAll('[data-cat]').forEach((card) => {
+    card.querySelector('[data-act=cat]').onclick = () => openPluginDialog(win, null, open[card.dataset.cat]);
+  });
+}
+
+function openPluginDialog(win, p, preset) {
+  const projects = p?.projects || (preset ? [] : 'all');
+  openDialog(`
+    <h2>${p ? 'Editar plugin' : 'Novo plugin'}</h2>
+    <label>Repositório (GitHub, GitLab ou Codeberg, com <code>.claude-plugin/plugin.json</code>)
+      <input name="repo" required value="${esc(p?.repo || preset?.repo || '')}" placeholder="https://github.com/dono/repo" /></label>
+    <label>Nome<input name="name" maxlength="40" value="${esc(p?.name || preset?.name || '')}" /></label>
+    <label>Versão (branch ou tag, vazio = a principal)<input name="ref" value="${esc(p?.ref || '')}" placeholder="main" /></label>
+    ${preset ? `<p class="muted dialog-hint">⚠️ ${esc(preset.note)}</p>` : ''}
+    <fieldset class="areas"><legend>Mesas que usam este plugin</legend>
+      <label class="option"><input type="radio" name="scope" value="all" ${projects === 'all' ? 'checked' : ''} /><span>Todas as mesas</span></label>
+      <label class="option"><input type="radio" name="scope" value="some" ${projects === 'all' ? '' : 'checked'} /><span>Só estas:</span></label>
+      <div class="mcp-projects">${state.projects.map((q) => `<label class="option"><input type="checkbox" name="proj" value="${q.id}"
+        ${projects !== 'all' && projects.includes(q.id) ? 'checked' : ''} /><span>${esc(q.name)}</span></label>`).join('')}</div>
+    </fieldset>
+  `, async (d) => {
+    const body = { repo: d.repo.trim(), name: d.name.trim(), ref: d.ref.trim() };
+    body.projects = d.scope === 'all' ? 'all' : [...form.querySelectorAll('input[name=proj]:checked')].map((i) => i.value);
+    try {
+      if (p) await api('PATCH', `/api/plugins/${p.id}`, body, { quiet: true });
+      else await api('POST', '/api/plugins', body, { quiet: true });
+      loadPlugins(win);
+    } catch (e) {
+      alert(e.message);
+    }
+  });
+}
+
 function openMcpDialog(win, s) {
   const type = s?.type || 'http';
   const projects = s?.projects || 'all';
@@ -3557,6 +3650,7 @@ renderSound();
 document.getElementById('btn-env').onclick = () => openEnvWindow();
 document.getElementById('btn-account').onclick = () => openAccountWindow();
 document.getElementById('btn-mcp').onclick = () => openMcpWindow();
+document.getElementById('btn-plugins').onclick = () => openPluginsWindow();
 document.getElementById('btn-vars').onclick = () => openVarsWindow();
 document.getElementById('btn-office-memory').onclick = () => openOfficeMemoryWindow();
 

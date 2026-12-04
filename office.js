@@ -79,6 +79,8 @@ class Office {
     }
     s.environments ??= {};
     s.mcpServers ??= [];
+    // plugins do Claude Code (repositório git) para todas as mesas ou só algumas: o conector clona no PC
+    s.plugins ??= [];
     // memória do escritório: notas gerais + um bloco por projeto (enviado pela mesa)
     s.officeMemory ??= { general: '', projects: {} };
     // luz do escritório: `on` é a escolha do usuário e `at` quando foi feita. Apagada de dia, o navegador acende sozinha ao escurecer
@@ -381,6 +383,13 @@ class Office {
       ...(lost(s.url) ? ['URL'] : []),
       ...Object.entries({ ...s.headers, ...s.env }).filter(([, v]) => lost(v)).map(([k]) => k),
     ];
+  }
+
+  // Plugins ligados desta mesa, no formato que o conector clona.
+  pluginsFor(projectId) {
+    return this.state.plugins
+      .filter((p) => p.enabled !== false && (!p.projects || p.projects === 'all' || p.projects.includes(projectId)))
+      .map((p) => ({ id: p.id, name: p.name, repo: p.repo, ref: p.ref || '' }));
   }
 
   mcpPublic() {
