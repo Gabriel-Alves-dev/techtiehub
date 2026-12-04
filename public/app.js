@@ -2069,10 +2069,74 @@ function loadPos(key) {
 function savePos(win) {
   try {
     const el = win.el;
-    localStorage.setItem('hub.win.' + win.key, JSON.stringify({
-      x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: win.minimized ? win.h : el.offsetHeight,
-    }));
+    // fixada: guarda só o lado e mantém a posição solta de antes, para onde ela volta ao soltar
+    const data = win.dock
+      ? { ...loadPos(win.key), dock: win.dock }
+      : { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: win.minimized ? win.h : el.offsetHeight, dock: null };
+    localStorage.setItem('hub.win.' + win.key, JSON.stringify(data));
   } catch {}
+}
+
+// ---------- Janelas fixadas nas laterais (esquerda/direita), empilhadas e com largura ajustável ----------
+const docks = { l: document.getElementById('dock-l'), r: document.getElementById('dock-r') };
+const dropZones = {};
+for (const s of ['l', 'r']) {
+  dropZones[s] = Object.assign(document.createElement('div'), { className: 'dropzone', id: 'dz-' + s });
+  document.body.appendChild(dropZones[s]);
+  const w = Number(localStorage.getItem('hub.dock.' + s));
+  docks[s].style.width = Math.min(Math.max(w || 440, 300), innerWidth * 0.6) + 'px';
+  const grip = docks[s].querySelector('.dock-grip');
+  grip.addEventListener('pointerdown', (e) => {
+    grip.setPointerCapture(e.pointerId);
+    grip.classList.add('on');
+    const move = (ev) => {
+      const w = s === 'l' ? ev.clientX : innerWidth - ev.clientX;
+      docks[s].style.width = Math.round(Math.min(Math.max(w, 300), innerWidth * 0.6)) + 'px';
+    };
+    const up = () => {
+      grip.classList.remove('on');
+      grip.removeEventListener('pointermove', move);
+      grip.removeEventListener('pointerup', up);
+      try { localStorage.setItem('hub.dock.' + s, parseInt(docks[s].style.width)); } catch {}
+      window.dispatchEvent(new Event('resize')); // o escritório se reajusta ao espaço que sobrou
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+  });
+}
+
+function refreshDocks() {
+  for (const s of ['l', 'r']) docks[s].hidden = ![...wins.values()].some((w) => w.dock === s);
+  window.dispatchEvent(new Event('resize'));
+}
+
+function dockWindow(win, side) {
+  if (!win.dock) {
+    if (!win.minimized) win.h = win.el.offsetHeight;
+    savePos(win); // guarda a posição solta antes de sair dela
+  }
+  win.dock = side;
+  const el = win.el;
+  el.classList.add('docked');
+  el.style.cssText = ''; // largura e altura passam a ser da coluna
+  docks[side].appendChild(el);
+  savePos(win);
+  refreshDocks();
+}
+
+function undockWindow(win, x, y) {
+  const saved = loadPos(win.key);
+  win.dock = null;
+  const el = win.el;
+  el.classList.remove('docked');
+  winLayer.appendChild(el);
+  el.style.width = Math.min(saved?.w || 440, innerWidth - 20) + 'px';
+  win.h = Math.min(saved?.h || 560, innerHeight - 90);
+  el.style.height = win.minimized ? '' : win.h + 'px';
+  placeWindow(win, x ?? saved?.x ?? 90, y ?? saved?.y ?? 90);
+  focusWindow(win);
+  savePos(win);
+  refreshDocks();
 }
 
 function placeWindow(win, x, y) {
@@ -2091,13 +2155,16 @@ function closeWindow(win) {
   win.onClose?.();
   win.el.remove();
   wins.delete(win.key);
+  if (win.dock) refreshDocks();
   if (win.projectId && selected?.id === win.projectId) selected = null;
   updateHint();
 }
 
 function toggleMin(win) {
   win.minimized = !win.minimized;
-  if (win.minimized) {
+  if (win.dock) {
+    // fixada: quem manda na altura é a coluna, não o estilo
+  } else if (win.minimized) {
     win.h = win.el.offsetHeight;
     win.el.style.height = '';
   } else {
@@ -2120,6 +2187,9 @@ function openWindow(key, { w = 440, h = 560, anchor, cls = '' }, build) {
   el.innerHTML = `
     <header class="win-bar">
       <span class="win-title"></span>
+      <button class="win-btn d-l" data-act="dock-l" title="Fixar na lateral esquerda">◧</button>
+      <button class="win-btn d-r" data-act="dock-r" title="Fixar na lateral direita">◨</button>
+      <button class="win-btn d-free" data-act="free" title="Soltar a janela">⧉</button>
       <button class="win-btn" data-act="min" title="Minimizar">—</button>
       <button class="win-btn" data-act="close" title="Fechar">✕</button>
     </header>
@@ -2142,15 +2212,31 @@ function openWindow(key, { w = 440, h = 560, anchor, cls = '' }, build) {
   placeWindow(win, x, y);
 
   const bar = el.querySelector('.win-bar');
+  const edgeOf = (ev) => (ev.clientX < 40 ? 'l' : ev.clientX > innerWidth - 40 ? 'r' : null);
   bar.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) return;
-    const dx = e.clientX - el.offsetLeft, dy = e.clientY - el.offsetTop;
+    let dx = e.clientX - el.offsetLeft, dy = e.clientY - el.offsetTop;
+    let dragging = !win.dock; // fixada: só começa a soltar depois de arrastar um pouco
     bar.setPointerCapture(e.pointerId);
-    const move = (ev) => placeWindow(win, ev.clientX - dx, ev.clientY - dy);
-    const up = () => {
+    const move = (ev) => {
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 8) return;
+        dx = 120; dy = 14;
+        undockWindow(win, ev.clientX - dx, ev.clientY - dy);
+        bar.setPointerCapture(e.pointerId); // mudar de pai no DOM solta a captura
+        dragging = true;
+      }
+      placeWindow(win, ev.clientX - dx, ev.clientY - dy);
+      const edge = innerWidth > 760 ? edgeOf(ev) : null; // largar na borda da tela fixa a janela
+      for (const s of ['l', 'r']) dropZones[s].classList.toggle('on', edge === s);
+    };
+    const up = (ev) => {
       bar.removeEventListener('pointermove', move);
       bar.removeEventListener('pointerup', up);
-      savePos(win);
+      for (const s of ['l', 'r']) dropZones[s].classList.remove('on');
+      const edge = dragging && !win.dock && innerWidth > 760 ? edgeOf(ev) : null;
+      if (edge) dockWindow(win, edge);
+      else if (!win.dock) savePos(win);
     };
     bar.addEventListener('pointermove', move);
     bar.addEventListener('pointerup', up);
@@ -2159,9 +2245,13 @@ function openWindow(key, { w = 440, h = 560, anchor, cls = '' }, build) {
   el.addEventListener('pointerdown', () => focusWindow(win));
   el.querySelector('[data-act=close]').onclick = () => closeWindow(win);
   el.querySelector('[data-act=min]').onclick = () => toggleMin(win);
-  new ResizeObserver(() => { if (!win.minimized) savePos(win); }).observe(el);
+  el.querySelector('[data-act=dock-l]').onclick = () => dockWindow(win, 'l');
+  el.querySelector('[data-act=dock-r]').onclick = () => dockWindow(win, 'r');
+  el.querySelector('[data-act=free]').onclick = () => undockWindow(win);
+  new ResizeObserver(() => { if (!win.minimized && !win.dock) savePos(win); }).observe(el);
 
   build(win);
+  if (saved?.dock && innerWidth > 760) dockWindow(win, saved.dock);
   focusWindow(win);
   updateHint();
   return win;

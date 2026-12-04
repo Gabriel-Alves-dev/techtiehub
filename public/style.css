@@ -293,6 +293,26 @@ fieldset.areas legend { padding: 0 4px; font-size: 12px; color: var(--muted); }
 .win-bar:active { cursor: grabbing; }
 .win-title { flex: 1; display: flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; overflow: hidden; }
 .win-btn { padding: 4px 8px; box-shadow: none; font-size: 9px; }
+
+/* ---------- janelas fixadas nas laterais ---------- */
+.dock {
+  position: relative; flex: none; display: flex; flex-direction: column; gap: 2px;
+  min-height: 0; overflow-y: auto; background: var(--panel-2);
+}
+.dock[hidden] { display: none; }
+.dock-l { border-right: 2px solid var(--line); }
+.dock-r { border-left: 2px solid var(--line); }
+.dock-grip { position: absolute; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; }
+.dock-l .dock-grip { right: -5px; }
+.dock-r .dock-grip { left: -5px; }
+.dock-grip:hover, .dock-grip.on { background: var(--accent); opacity: 0.5; }
+.win.docked { position: relative; flex: 1 1 0; width: auto; min-width: 0; resize: none; box-shadow: none; animation: none; }
+.win.docked.min { flex: none; }
+.win.docked .win-bar { cursor: grab; }
+.win:not(.docked) .d-free, .win.docked .d-l, .win.docked .d-r { display: none; }
+.dropzone { position: fixed; top: 0; bottom: 0; width: 120px; background: var(--accent); opacity: 0; pointer-events: none; z-index: 60; transition: opacity 0.1s; }
+.dropzone.on { opacity: 0.25; }
+#dz-l { left: 0; } #dz-r { right: 0; }
 .win-body { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; padding: 12px; }
 .win-project .win-body { display: flex; flex-direction: column; overflow: hidden; }
 
@@ -603,7 +623,8 @@ button.warn { color: var(--warn); border-color: var(--warn); }
     padding-bottom: env(safe-area-inset-bottom);
   }
   .win-bar { cursor: default; padding: 8px 8px 8px 12px; padding-top: max(8px, env(safe-area-inset-top)); }
-  .win-btn[data-act=min] { display: none; }
+  .win-btn[data-act=min], .d-l, .d-r, .d-free { display: none !important; }
+  .dock, .dropzone { display: none !important; }
   .win-btn { padding: 8px 12px; font-size: 11px; }
   /* 16px evita o zoom automático do iPhone ao tocar num campo */
   input, select, textarea { font-size: 16px; }
