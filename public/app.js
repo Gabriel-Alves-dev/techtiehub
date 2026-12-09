@@ -2589,6 +2589,135 @@ function renderOfficeMemory(win) {
   }));
 }
 
+// ---------- Janela do cofre de notas ----------
+// Estilo Obsidian: lista por pasta, busca, notas em Markdown com [[links]] e backlinks. Inclui como notas a memória
+// do escritório e a de cada mesa (virtuais: editar grava na memória de origem). Os agentes leem e escrevem aqui também.
+function openVaultWindow() {
+  const win = openWindow('vault', { w: 820, h: 600, cls: 'win-vault' }, (win) => {
+    win.titleEl.textContent = '📚 Cofre de notas';
+    win.vault = { notes: [], sel: null, q: '', editing: false, at: null };
+    win.render = (w) => { if (!w.vault.editing && w.vault.at !== state.vaultAt) loadVault(w); };
+  });
+  loadVault(win);
+}
+
+async function loadVault(win) {
+  const v = win.vault;
+  v.at = state.vaultAt;
+  v.notes = (await api('GET', '/api/vault')).notes;
+  if (v.sel && !v.notes.some((n) => n.id === v.sel)) v.sel = null;
+  if (!v.editing) renderVault(win);
+}
+
+const vaultKey = (t) => String(t || '').trim().toLowerCase();
+
+// Markdown simples (títulos, listas, citação, código, negrito) + [[links]]; link sem nota correspondente fica vermelho.
+function vaultHtml(body, notes) {
+  const byTitle = new Map(notes.map((n) => [vaultKey(esc(n.title)), n])); // o texto já passou por esc() quando o link é lido
+  const inline = (s) => formatText(s).replace(/\[\[([^\]\n]+)\]\]/g, (_, raw) => {
+    const t = raw.split('|')[0].trim();
+    const label = raw.includes('|') ? raw.split('|')[1].trim() : t;
+    const hit = byTitle.get(vaultKey(t));
+    return `<a class="wl${hit ? '' : ' miss'}" data-link="${hit ? hit.id : ''}" data-title="${t}">${label}</a>`;
+  });
+  const out = [];
+  let list = false, code = false;
+  for (const line of String(body).split('\n')) {
+    if (/^```/.test(line)) { out.push(code ? '</pre>' : '<pre>'); code = !code; continue; }
+    if (code) { out.push(esc(line) + '\n'); continue; }
+    const li = line.match(/^\s*[-*]\s+(.*)/);
+    if (li && !list) { out.push('<ul>'); list = true; }
+    if (!li && list) { out.push('</ul>'); list = false; }
+    const h = line.match(/^(#{1,4})\s+(.*)/);
+    if (li) out.push(`<li>${inline(li[1])}</li>`);
+    else if (h) out.push(`<h${h[1].length + 2}>${inline(h[2])}</h${h[1].length + 2}>`);
+    else if (/^>\s?/.test(line)) out.push(`<blockquote>${inline(line.replace(/^>\s?/, ''))}</blockquote>`);
+    else out.push(line.trim() ? `<p>${inline(line)}</p>` : '');
+  }
+  if (list) out.push('</ul>');
+  if (code) out.push('</pre>');
+  return out.join('');
+}
+
+function renderVault(win) {
+  const v = win.vault;
+  const note = v.notes.find((n) => n.id === v.sel);
+  const q = vaultKey(v.q);
+  const shown = q ? v.notes.filter((n) => vaultKey(n.title).includes(q) || vaultKey(n.body).includes(q)) : v.notes;
+  const folders = {};
+  for (const n of shown) (folders[n.folder || 'Sem pasta'] ??= []).push(n);
+  const links = (n) => [...String(n.body).matchAll(/\[\[([^\]\n|]+)/g)].map((m) => vaultKey(m[1]));
+  const back = note ? v.notes.filter((n) => n.id !== note.id && links(n).includes(vaultKey(note.title))) : [];
+  const item = (n) => `<div class="vt-item${n.id === v.sel ? ' on' : ''}" data-id="${n.id}">${n.virtual ? '🧠 ' : ''}${esc(n.title)}</div>`;
+
+  win.body.innerHTML = `<div class="vt">
+    <aside class="vt-side">
+      <input class="vt-q" type="search" placeholder="Buscar nas notas…" value="${esc(v.q)}" />
+      <button class="primary" data-act="new">+ Nova nota</button>
+      <div class="vt-list">${Object.entries(folders).sort(([a], [b]) => a.localeCompare(b)).map(([f, ns]) =>
+        `<div class="vt-folder">📁 ${esc(f)}</div>${ns.sort((a, b) => a.title.localeCompare(b.title)).map(item).join('')}`).join('')
+        || '<p class="muted">Nenhuma nota.</p>'}</div>
+    </aside>
+    <section class="vt-main">${v.editing ? editHtml(note) : note ? `
+      <div class="vt-head"><h2>${esc(note.title)}</h2>
+        <div class="muted">${note.folder ? '📁 ' + esc(note.folder) + ' · ' : ''}${note.virtual ? 'memória (editar muda a memória de origem)' : ''}${note.by ? ' · ' + esc(note.by) : ''}${note.at ? ' · ' + timeAgo(note.at) : ''}</div>
+        <div class="row"><button data-act="edit">✏️ Editar</button>${note.virtual ? '' : '<button class="danger" data-act="del">Apagar</button>'}</div></div>
+      <div class="vt-body msg-assistant">${vaultHtml(note.body, v.notes) || '<p class="muted">(vazia)</p>'}</div>
+      <h4>Backlinks</h4>
+      ${back.map((n) => `<div class="vt-item" data-id="${n.id}">↩ ${esc(n.title)}</div>`).join('') || '<p class="muted">Nenhuma nota aponta para esta.</p>'}`
+      : `<p class="muted">Escolha uma nota ou crie uma nova. Use <code>[[Título]]</code> para ligar notas. A memória do escritório e a de cada mesa
+        já aparecem aqui (🧠), e os agentes também buscam e escrevem neste cofre.</p>`}</section>
+  </div>`;
+
+  const $ = (s) => win.body.querySelector(s);
+  const open = (id) => { v.sel = id; v.editing = false; renderVault(win); };
+  $('.vt-q').oninput = (e) => {
+    v.q = e.target.value;
+    renderVault(win);
+    const el = $('.vt-q'); el.focus(); el.setSelectionRange(v.q.length, v.q.length);
+  };
+  win.body.querySelectorAll('.vt-item').forEach((el) => (el.onclick = () => open(el.dataset.id)));
+  win.body.querySelectorAll('a.wl').forEach((a) => (a.onclick = () => {
+    if (a.dataset.link) return open(a.dataset.link);
+    v.sel = null; v.editing = true; v.draft = { title: a.dataset.title, folder: '', body: '' };
+    renderVault(win);
+  }));
+  $('[data-act=new]').onclick = () => { v.sel = null; v.editing = true; v.draft = { title: '', folder: '', body: '' }; renderVault(win); };
+  const edit = $('[data-act=edit]');
+  if (edit) edit.onclick = () => { v.editing = true; v.draft = { title: note.title, folder: note.folder || '', body: note.body }; renderVault(win); };
+  const del = $('[data-act=del]');
+  if (del) del.onclick = async () => {
+    if (!confirm(`Apagar a nota "${note.title}"?`)) return;
+    await api('DELETE', `/api/vault/${note.id}`);
+    v.sel = null;
+    loadVault(win);
+  };
+  if (v.editing) {
+    $('[data-act=cancel]').onclick = () => { v.editing = false; renderVault(win); };
+    $('[data-act=save]').onclick = async () => {
+      const r = await api('PUT', `/api/vault/${note ? note.id : 'new'}`, {
+        title: $('.vt-title').value, folder: $('.vt-folder-in')?.value ?? note?.folder, body: $('.vt-text').value,
+      });
+      v.editing = false;
+      v.sel = r.id;
+      await loadVault(win);
+      renderVault(win);
+    };
+  }
+}
+
+function editHtml(note) {
+  const d = win_vaultDraft();
+  const virtual = note?.virtual;
+  return `<div class="vt-edit">
+    <input class="vt-title" placeholder="Título" value="${esc(d.title)}" ${virtual ? 'disabled' : ''} />
+    ${virtual ? '' : `<input class="vt-folder-in" placeholder="Pasta (opcional)" value="${esc(d.folder)}" />`}
+    <textarea class="mem-text vt-text" placeholder="Markdown. [[Outra nota]] cria um link.">${esc(d.body)}</textarea>
+    <div class="row"><button class="primary" data-act="save">Salvar</button><button data-act="cancel">Cancelar</button></div>
+  </div>`;
+}
+const win_vaultDraft = () => wins.get('vault').vault.draft || { title: '', folder: '', body: '' };
+
 // ---------- Janela de servidores MCP ----------
 // Os servidores ficam no hub (segredos criptografados) e vão para os agentes de qualquer PC.
 // A lista não vem no estado do escritório (tem dados sensíveis): é buscada ao abrir.
@@ -3743,6 +3872,7 @@ document.getElementById('btn-mcp').onclick = () => openMcpWindow();
 document.getElementById('btn-plugins').onclick = () => openPluginsWindow();
 document.getElementById('btn-vars').onclick = () => openVarsWindow();
 document.getElementById('btn-office-memory').onclick = () => openOfficeMemoryWindow();
+document.getElementById('btn-vault').onclick = () => openVaultWindow();
 
 // ---------- Menu "Mais" (agrupa os botões secundários do topo) ----------
 const moreMenu = document.getElementById('more-menu');

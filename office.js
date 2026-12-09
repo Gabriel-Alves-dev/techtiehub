@@ -8,6 +8,7 @@ const { Connectors } = require('./connectors');
 const { FileSessionStore } = require('./session-store');
 const { describeTool } = require('./describe');
 const { mask } = require('./secrets');
+const { Vault } = require('./vault');
 
 const STATUSES = ['trabalhando', 'ocioso', 'bloqueado', 'concluido'];
 const FLOORS = ['madeira', 'carpete', 'piso', 'escuro'];
@@ -54,6 +55,7 @@ class Office {
     this.usage = {}; // envId -> { subscription, fiveHour, sevenDay, at } — limite de uso da conta Claude (não salvo)
     this.chats = new ChatStore(path.join(dir, 'chats'), (projectId, entry) => this.broadcast('chat', { projectId, entry }));
     this.sessions = new FileSessionStore(path.join(dir, 'sessions'));
+    this.vault = new Vault(this);
     this.connectors = new Connectors({
       onChange: () => this.broadcast(null, this.snapshot()),
       onDisconnect: (envId) => this.onDisconnect(envId),
@@ -83,6 +85,7 @@ class Office {
     s.plugins ??= [];
     // memória do escritório: notas gerais + um bloco por projeto (enviado pela mesa)
     s.officeMemory ??= { general: '', projects: {} };
+    s.vaultAt ??= 0; // última mudança no cofre de notas (vault.js); o navegador recarrega a janela por ele
     // luz do escritório: `on` é a escolha do usuário e `at` quando foi feita. Apagada de dia, o navegador acende sozinha ao escurecer
     s.lights ??= { on: true, at: 0 };
     // relatórios do dia: { 'AAAA-MM-DD': { projectId: { text, at, agent } } } — guarda 30 dias
@@ -268,7 +271,8 @@ class Office {
       '# Você trabalha no escritório Techtie Hub',
       `Você é ${a ? `${a.name}${a.role ? `, ${a.role}` : ''}` : 'o agente'}, responsável pela mesa "${p.name}"${p.description ? ` (${p.description})` : ''}. ` +
       'O escritório tem outros agentes, cada um cuidando de um projeto' + (secName ? `, e ${secs.length > 1 ? 'secretárias' : 'uma secretária'} (${secName}) que ${secs.length > 1 ? 'organizam e distribuem' : 'organiza e distribui'} as demandas.` : '.'),
-      'Ferramentas do escritório (servidor "escritorio"): enviar_relatorio, salvar_memoria_projeto, avisar_secretaria, ler_memoria_escritorio e listar_mesas. ' +
+      'Ferramentas do escritório (servidor "escritorio"): enviar_relatorio, salvar_memoria_projeto, avisar_secretaria, ler_memoria_escritorio e listar_mesas, ' +
+      'além do cofre de notas (buscar_notas, ler_nota e salvar_nota). ' +
       'Quando o usuário pedir para mandar o relatório, avisar ou falar com a secretária, ou salvar algo na memória do projeto/escritório, ' +
       'use essas ferramentas: não procure arquivos ou configurações no projeto para isso.',
       'Pedidos que começam com "📨 Demanda da secretária" foram passados por ela: trabalhe neles normalmente. O usuário acompanha e responde por aqui.',

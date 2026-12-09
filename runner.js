@@ -389,6 +389,17 @@ class Runner {
           safe(() => call('GET', 'desks'))),
         tool('ler_memoria_escritorio', 'Lê a memória do escritório: notas gerais e o resumo de cada projeto.', {},
           safe(() => call('GET', 'memory'))),
+        tool('buscar_notas', 'Busca no cofre de notas do escritório (base de conhecimento: memórias das mesas, notas gerais e notas do usuário). ' +
+          'Devolve títulos e trechos; use ler_nota para o texto inteiro.',
+          { consulta: z.string().describe('palavras a procurar') },
+          safe(({ consulta }) => call('GET', 'vault-search', { consulta }))),
+        tool('ler_nota', 'Lê uma nota do cofre pelo título (ou parte única dele). As notas usam [[Título]] para apontar para outras notas.',
+          { nota: z.string().describe('título da nota') },
+          safe(({ nota }) => call('GET', 'vault-read', { nota }))),
+        tool('salvar_nota', 'Cria ou atualiza uma nota no cofre (Markdown; use [[Título]] para ligar a outras notas). Se o título já existe, ' +
+          'substitui o texto, ou acrescenta ao final com acrescentar=true. Use para registrar decisões, procedimentos e aprendizados duráveis.',
+          { titulo: z.string(), texto: z.string(), pasta: z.string().optional().describe('padrão: nome da sua mesa'), acrescentar: z.boolean().optional() },
+          safe((a) => call('POST', 'vault-write', a))),
         ...(isSec ? this.secretaryOnly(tool, z, call, safe) : [
           tool('enviar_relatorio', 'Envia o relatório do dia desta mesa para a secretária. Escreva você mesmo, em tópicos: o que foi feito hoje, ' +
             'o que ficou pendente, bloqueios e próximos passos.',

@@ -256,6 +256,21 @@ async function connectorApi(req, res, url, op, sub) {
         projetos: Object.fromEntries(Object.entries(mem.projects).map(([id, b]) => [o.state.projects.find((p) => p.id === id)?.name || id, b.text])),
       });
     }
+    // cofre de notas: todas as mesas (e a secretária) buscam, leem e escrevem
+    if (sub === 'vault-search') return send(res, 200, o.vault.search(body.consulta));
+    if (sub === 'vault-read') {
+      const f = o.vault.find(body.nota);
+      return f.error ? send(res, 404, { error: f.error }) : send(res, 200, { titulo: f.note.title, pasta: f.note.folder || '', texto: f.note.body });
+    }
+    if (sub === 'vault-write' && req.method === 'POST') {
+      const texto = String(body.texto || '').trim();
+      if (!texto) return send(res, 400, { error: 'texto vazio' });
+      // nota nova sem pasta vai para a pasta da mesa; existente (inclusive memórias) mantém a dela
+      const r = o.vault.write({ title: body.titulo, folder: body.pasta, defaultFolder: me.name, body: texto, append: body.acrescentar === true || body.acrescentar === 'true', by: meAgent });
+      if (r.error) return send(res, 400, { error: r.error });
+      o.addLog(o.agentOf(me.id)?.id || null, me.id, `Nota salva no cofre: ${r.title}`);
+      return send(res, 200, { ok: true, titulo: r.title });
+    }
     if (sub === 'report' && req.method === 'POST') {
       const texto = String(body.texto || '').trim();
       if (!texto) return send(res, 400, { error: 'relatório vazio' });
@@ -881,6 +896,18 @@ async function officeApi(req, res, url, o, user) {
     else return send(res, 405, { error: 'método não permitido' });
     o.save();
     return send(res, 200, { ok: true });
+  }
+
+  // ---------- Cofre de notas (vault.js) ----------
+  if (resource === 'vault') {
+    if (method === 'GET' && !id) return send(res, 200, { notes: o.vault.all() });
+    if (method === 'PUT') {
+      // id "new" cria; senão edita (notas virtuais gravam na memória de origem)
+      const r = o.vault.write({ id: id === 'new' ? null : id, title: body.title, folder: body.folder, body: body.body, by: 'você' });
+      return send(res, r.error ? 400 : 200, r);
+    }
+    if (method === 'DELETE' && id) return send(res, o.vault.remove(id) ? 200 : 404, { ok: true });
+    return send(res, 405, { error: 'método não permitido' });
   }
 
   // luz do escritório: { on }. Cada clique registra `at`: o navegador só acende sozinho ao escurecer se foi apagada antes do anoitecer
