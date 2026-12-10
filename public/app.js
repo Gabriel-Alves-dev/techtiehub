@@ -166,10 +166,10 @@ const capFirst = (t, before) => (!before || /[.!?\n]\s*$/.test(before) ? t.charA
 
 // Liga um botão 🎤 a uma caixa de texto: clique para falar, clique de novo para parar. Cada frase dita entra no texto.
 // Comandos falados: "comando enviar" (chama onSend) e "comando limpar" (apaga a caixa).
-function attachMic(box, btn, { onSend } = {}) {
+function attachMic(box, btn, { onSend, autoSend } = {}) {
   const TITLE = 'Falar em vez de digitar (ditado por voz). Diga "vírgula", "ponto final" ou "nova linha" para pontuar; "comando enviar" envia e "comando limpar" apaga.';
   btn.title = TITLE;
-  let rec = null, on = false, base = '', lastHeard = 0, netFails = 0;
+  let rec = null, on = false, base = '', lastHeard = 0, netFails = 0, paused = false, liveMode = false;
   const ui = (listening) => { btn.classList.toggle('listening', listening); btn.title = listening ? 'Ouvindo… clique para parar' : TITLE; };
   let srv = null; // gravação para transcrever no hub: { stream, ctx, timer, recorder }
   const stop = () => {
@@ -232,10 +232,12 @@ function attachMic(box, btn, { onSend } = {}) {
       let peak = 0;
       for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
       const now = Date.now();
+      // em pausa (o agente está respondendo ou falando): ignora o que o microfone pegar, para não ouvir a própria voz da resposta
+      if (paused) { heard = false; quietSince = 0; lastHeard = now; startedAt = now; return; }
       if (peak > 12) { heard = true; lastHeard = now; quietSince = 0; } else if (!quietSince) quietSince = now;
       // fim de frase: pausa de ~1,1 s depois de ouvir fala (ou trecho longo demais)
       if ((heard && quietSince && now - quietSince > 1100) || now - startedAt > 55000) { s.recorder.stop(); newClip(); }
-      else if (!heard && now - lastHeard > 45000) { stop(); toast('Ditado desligado por falta de fala'); }
+      else if (!heard && now - lastHeard > (liveMode ? 600000 : 45000)) { stop(); toast('Ditado desligado por falta de fala'); }
     }, 100);
   };
   const commit = (raw) => {
@@ -247,6 +249,7 @@ function attachMic(box, btn, { onSend } = {}) {
     box.value = base;
     box.dispatchEvent(new Event('input', { bubbles: true }));
     if (cmd === 'enviar') { stop(); onSend?.(); }
+    else if (autoSend?.() && cmd !== 'limpar' && box.value.trim()) { onSend?.(); base = ''; } // modo live: cada frase já vai
   };
   const begin = () => {
     const SR = speechAPI();
@@ -292,45 +295,114 @@ function attachMic(box, btn, { onSend } = {}) {
     box.focus();
     if (viaHub) beginServer(); else begin();
   };
-  return { stop, get listening() { return on; } };
+  // modo live: liga já pela transcrição do hub (precisa de pausa/retomada e de envio automático), sem depender do serviço do navegador
+  const live = (yes) => {
+    if (!yes) { liveMode = false; paused = false; return stop(); }
+    if (!navigator.mediaDevices?.getUserMedia) return toast('Modo live indisponível neste navegador');
+    if (on) stop();
+    liveMode = true; paused = false; base = box.value; on = true; lastHeard = Date.now(); ui(true);
+    beginServer();
+  };
+  return { stop, live, pause: () => { paused = true; }, resume: () => { paused = false; lastHeard = Date.now(); }, get listening() { return on; } };
 }
 
 // ---------- Leitura em voz alta ----------
-// Usa a síntese de voz do navegador (speechSynthesis, roda no aparelho, sem enviar nada ao hub). Cada resposta do agente
-// ganha um 🔊, e o botão 🔈 da conversa liga a leitura automática das respostas novas (a escolha fica salva).
-const ttsOK = () => 'speechSynthesis' in window;
+// Voz de IA: o hub converte o texto em áudio (OpenAI, rota /api/speak) e o navegador toca. Se a chave não existe ou a
+// rota falha, cai para a voz do próprio navegador (speechSynthesis). Cada resposta do agente ganha um 🔊, e o botão 🔈
+// da conversa liga a leitura automática das respostas novas. A escolha de voz fica salva neste navegador.
+const TTS_VOICES = { browser: 'Navegador (robótica)', coral: 'Coral', nova: 'Nova', shimmer: 'Shimmer', sage: 'Sage', alloy: 'Alloy', onyx: 'Onyx (grave)', echo: 'Echo', ash: 'Ash', fable: 'Fable' };
+const ttsOK = () => 'speechSynthesis' in window || typeof Audio === 'function';
 const ttsAuto = () => localStorage.getItem('hub.tts') === '1';
+const ttsVoice = () => (TTS_VOICES[localStorage.getItem('hub.voice')] ? localStorage.getItem('hub.voice') : 'coral');
 let ttsEl = null; // botão da resposta que está sendo lida
+let ttsQueue = [], ttsBusy = false, ttsGen = 0, ttsAudio = null, ttsBrowserOnly = false;
 // tira o que não faz sentido ouvir (código, links, símbolos de Markdown)
 const ttsClean = (t) => String(t).replace(/```[\s\S]*?```/g, ' trecho de código. ').replace(/`([^`]+)`/g, '$1').replace(/https?:\/\/\S+/g, ' link ')
   .replace(/[*_#>|~]+/g, ' ').replace(/\[\[([^\]|]+)[^\]]*\]\]/g, '$1').replace(/\s+/g, ' ').trim();
+const ttsIdle = () => !ttsBusy && !ttsQueue.length;
 function ttsStop() {
-  if (!ttsOK()) return;
-  speechSynthesis.cancel();
+  ttsGen++;
+  ttsQueue = [];
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  if (ttsAudio) { ttsAudio.pause(); ttsAudio = null; }
   ttsEl?.classList.remove('speaking');
   ttsEl = null;
+  ttsBusy = false;
 }
-function ttsSpeak(text, el) {
-  if (!ttsOK()) return toast('Leitura em voz indisponível neste navegador');
-  ttsStop();
-  const clean = ttsClean(text);
-  if (!clean) return;
-  // o Chrome corta falas longas: lê em pedaços de frases
-  const parts = clean.match(/[^.!?;:]+[.!?;:]*\s*/g) || [clean];
-  const chunks = [];
-  for (const p of parts) (chunks.length && chunks[chunks.length - 1].length + p.length < 180 ? chunks[chunks.length - 1] += p : chunks.push(p));
-  const voices = speechSynthesis.getVoices();
-  const voice = voices.find((v) => /^pt-BR/i.test(v.lang) && /natural|google|online/i.test(v.name)) || voices.find((v) => /^pt-BR/i.test(v.lang)) || voices.find((v) => /^pt/i.test(v.lang));
-  ttsEl = el || null;
-  el?.classList.add('speaking');
-  chunks.forEach((c, i) => {
-    const u = new SpeechSynthesisUtterance(c);
-    u.lang = 'pt-BR'; if (voice) u.voice = voice;
-    if (i === chunks.length - 1) u.onend = u.onerror = () => { if (ttsEl === el) { el?.classList.remove('speaking'); ttsEl = null; } };
-    speechSynthesis.speak(u);
+// frases juntas em pedaços de até `max` caracteres
+function ttsChunks(clean, max) {
+  const out = [];
+  for (const p of clean.match(/[^.!?;:]+[.!?;:]*\s*/g) || [clean]) (out.length && out[out.length - 1].length + p.length < max ? out[out.length - 1] += p : out.push(p));
+  return out;
+}
+const ttsFetch = async (text) => {
+  const res = await fetch('/api/speak', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, voice: ttsVoice() }) });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'erro');
+  return URL.createObjectURL(await res.blob());
+};
+function playUrl(url, gen) {
+  return new Promise((ok) => {
+    const a = (ttsAudio = new Audio(url));
+    const done = () => { URL.revokeObjectURL(url); ok(); };
+    a.onended = a.onerror = done;
+    a.onpause = () => { if (gen !== ttsGen) done(); }; // ttsStop() pausa
+    a.play().catch(done);
   });
 }
-if (ttsOK()) speechSynthesis.getVoices(); // algumas versões só carregam a lista depois da primeira chamada
+function playBrowser(text, gen) {
+  return new Promise((ok) => {
+    if (!('speechSynthesis' in window) || gen !== ttsGen) return ok();
+    const voices = speechSynthesis.getVoices();
+    const voice = voices.find((v) => /^pt-BR/i.test(v.lang) && /natural|google|online/i.test(v.name)) || voices.find((v) => /^pt-BR/i.test(v.lang)) || voices.find((v) => /^pt/i.test(v.lang));
+    const parts = ttsChunks(text, 180); // o Chrome corta falas longas
+    parts.forEach((c, i) => {
+      const u = new SpeechSynthesisUtterance(c);
+      u.lang = 'pt-BR'; if (voice) u.voice = voice;
+      if (i === parts.length - 1) u.onend = u.onerror = () => ok();
+      speechSynthesis.speak(u);
+    });
+  });
+}
+async function ttsPump() {
+  if (ttsBusy) return;
+  ttsBusy = true;
+  const gen = ttsGen;
+  while (ttsQueue.length && gen === ttsGen) {
+    const { text, el } = ttsQueue.shift();
+    ttsEl?.classList.remove('speaking');
+    ttsEl = el || null;
+    el?.classList.add('speaking');
+    if (ttsVoice() !== 'browser' && !ttsBrowserOnly) {
+      const parts = ttsChunks(text, 600);
+      let next = ttsFetch(parts[0]);
+      try {
+        for (let i = 0; i < parts.length && gen === ttsGen; i++) {
+          const url = await next;
+          if (i + 1 < parts.length) { next = ttsFetch(parts[i + 1]); next.catch(() => {}); } // já busca o próximo enquanto este toca
+          if (gen !== ttsGen) { URL.revokeObjectURL(url); break; }
+          await playUrl(url, gen);
+        }
+        continue;
+      } catch (e) {
+        if (gen !== ttsGen) break;
+        ttsBrowserOnly = true; // sem chave ou OpenAI fora: usa a voz do navegador até recarregar a página
+        toast(e.message === 'nokey' ? 'Voz de IA precisa da variável OPENAI_API_KEY: usando a voz do navegador' : 'Voz de IA indisponível: usando a voz do navegador');
+      }
+    }
+    await playBrowser(text, gen);
+  }
+  if (gen === ttsGen) { ttsEl?.classList.remove('speaking'); ttsEl = null; ttsBusy = false; }
+}
+// queue: acrescenta ao que já está tocando (modo live); sem ele, interrompe e lê só esta
+function ttsSpeak(text, el, { queue } = {}) {
+  if (!ttsOK()) return toast('Leitura em voz indisponível neste navegador');
+  if (!queue) ttsStop();
+  const clean = ttsClean(text);
+  if (!clean) return;
+  ttsQueue.push({ text: clean, el });
+  ttsPump();
+}
+if ('speechSynthesis' in window) speechSynthesis.getVoices(); // algumas versões só carregam a lista depois da primeira chamada
 addEventListener('beforeunload', ttsStop);
 
 // Posição de cada mesa na grade (índice = fileira * colunas + coluna). O usuário arruma em room.slots;
@@ -2408,6 +2480,8 @@ function openProjectWindow(projectId) {
           <button data-act="attach" title="Anexar imagem (ou cole um print com Ctrl+V, ou arraste para a janela)">📎</button>
           <button data-act="mic" class="mic">🎤</button>
           <button data-act="tts" class="mic" title="Ler as respostas em voz alta (automático)">🔈</button>
+          <button data-act="live" class="mic" title="Modo conversa por voz: você fala, o agente responde falando, e a escuta volta sozinha (use fones para não ouvir o eco)">🎧</button>
+          <select data-act="voice" class="voice-sel" title="Voz da leitura"></select>
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
           <span class="spacer"></span>
           <button data-act="reset" title="Compactar a conversa: guarda o essencial na memória e começa uma sessão limpa (menos tokens)">🧹</button>
@@ -2455,7 +2529,13 @@ function openProjectWindow(projectId) {
       picker.value = '';
     };
     sendBtn.onclick = sendMsg;
-    win.mic = attachMic(input, win.body.querySelector('[data-act=mic]'), { onSend: sendMsg });
+    win.mic = attachMic(input, win.body.querySelector('[data-act=mic]'), {
+      autoSend: () => win.liveOn,
+      onSend: () => {
+        if (win.liveOn) { win.mic.pause(); win.liveSentAt = Date.now(); } // escuta de novo quando a resposta terminar de ser falada
+        return sendMsg();
+      },
+    });
     const ttsBtn = win.body.querySelector('[data-act=tts]');
     const ttsUi = () => { ttsBtn.textContent = ttsAuto() ? '🔊' : '🔈'; ttsBtn.classList.toggle('listening', ttsAuto()); };
     ttsBtn.onclick = () => {
@@ -2465,7 +2545,28 @@ function openProjectWindow(projectId) {
       ttsUi();
     };
     ttsUi();
-    win.onClose = () => { win.mic.stop(); ttsStop(); }; // fechar a janela desliga o microfone e a leitura
+    const voiceSel = win.body.querySelector('[data-act=voice]');
+    voiceSel.innerHTML = Object.entries(TTS_VOICES).map(([k, n]) => `<option value="${k}">${n}</option>`).join('');
+    voiceSel.value = ttsVoice();
+    voiceSel.onchange = () => { localStorage.setItem('hub.voice', voiceSel.value); ttsBrowserOnly = false; };
+    // modo conversa: ouve, envia, fala a resposta e volta a ouvir. Só retoma a escuta com o agente parado (ou esperando você) e a fala terminada
+    const liveBtn = win.body.querySelector('[data-act=live]');
+    const liveOff = () => {
+      win.liveOn = false; clearInterval(win.liveTimer);
+      liveBtn.classList.remove('listening'); win.mic.live(false); ttsStop();
+    };
+    liveBtn.onclick = () => {
+      if (win.liveOn) return liveOff();
+      win.liveOn = true; win.liveSentAt = 0;
+      liveBtn.classList.add('listening');
+      win.mic.live(true);
+      win.liveTimer = setInterval(() => {
+        if (!win.mic.listening) return liveOff(); // o microfone caiu (permissão, silêncio longo)
+        const l = state.live?.[projectId];
+        if (win.liveSentAt && (!l || l.pending) && ttsIdle() && Date.now() - win.liveSentAt > 1500) { win.liveSentAt = 0; win.mic.resume(); }
+      }, 300);
+    };
+    win.onClose = () => { liveOff(); win.mic.stop(); ttsStop(); }; // fechar a janela desliga o microfone e a leitura
     input.onkeydown = (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); }
     };
@@ -3390,7 +3491,8 @@ function onChatEvent({ projectId, entry }) {
   const node = chatEntry(entry);
   box.appendChild(node);
   if (atBottom || entry.role === 'user') box.scrollTop = box.scrollHeight;
-  if (entry.role === 'assistant' && ttsAuto()) ttsSpeak(entry.text, node.querySelector('.msg-tts'));
+  const w = wins.get('p:' + projectId);
+  if (entry.role === 'assistant' && (w?.liveOn || ttsAuto())) ttsSpeak(entry.text, node.querySelector('.msg-tts'), { queue: !!w?.liveOn });
 }
 
 // markdown mínimo: blocos de código, `código` e **negrito**

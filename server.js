@@ -925,6 +925,39 @@ async function officeApi(req, res, url, o, user) {
     }
   }
 
+  // ---------- Voz de IA: texto vira áudio (OpenAI), para ouvir as respostas em vez do robô do navegador ----------
+  // Devolve o MP3 direto; nada é guardado. Mesma chave do ditado.
+  if (resource === 'speak' && method === 'POST') {
+    const key = o.varsFor(null).OPENAI_API_KEY || process.env.OPENAI_API_KEY;
+    if (!key) return send(res, 400, { error: 'nokey' });
+    const text = String(body.text || '').trim().slice(0, 4000);
+    if (!text) return send(res, 400, { error: 'texto vazio' });
+    const voice = ['alloy', 'ash', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer'].includes(body.voice) ? body.voice : 'coral';
+    // gpt-4o-mini-tts entende instruções de sotaque; se o projeto da chave não tem acesso a ele, cai para o tts-1
+    const ask = (model) => fetch('https://api.openai.com/v1/audio/speech', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model, voice, response_format: 'mp3', input: text,
+        ...(model === 'gpt-4o-mini-tts' ? { instructions: 'Fale em português do Brasil, com sotaque brasileiro natural, tom simpático e ritmo de conversa.' } : {}),
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+    try {
+      let r = await ask('gpt-4o-mini-tts');
+      if (r.status === 403 || r.status === 404) r = await ask('tts-1');
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        return send(res, 502, { error: `OpenAI: ${j.error?.message || r.status}`.replace(/sk-[\w*.-]+/g, 'sk-…').slice(0, 200) });
+      }
+      const audio = Buffer.from(await r.arrayBuffer());
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': audio.length, 'Cache-Control': 'no-store' });
+      return res.end(audio);
+    } catch (e) {
+      return send(res, 502, { error: 'não consegui falar com a OpenAI: ' + e.message });
+    }
+  }
+
   // ---------- Cofre de notas (vault.js) ----------
   if (resource === 'vault') {
     if (method === 'GET' && !id) return send(res, 200, { notes: o.vault.all() });
