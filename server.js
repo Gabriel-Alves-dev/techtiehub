@@ -898,6 +898,33 @@ async function officeApi(req, res, url, o, user) {
     return send(res, 200, { ok: true });
   }
 
+  // ---------- Ditado por voz transcrito aqui (para navegadores sem o serviço de voz, como o Brave) ----------
+  // O navegador manda um trecho de áudio em base64; o hub repassa à OpenAI e devolve só o texto. Nada do áudio é guardado.
+  // A chave é a variável do escritório OPENAI_API_KEY (criptografada) ou a variável de ambiente do servidor.
+  if (resource === 'transcribe' && method === 'POST') {
+    const key = o.varsFor(null).OPENAI_API_KEY || process.env.OPENAI_API_KEY;
+    if (!key) return send(res, 400, { error: 'nokey' });
+    const bytes = Buffer.from(String(body.audio || ''), 'base64');
+    if (bytes.length < 1000) return send(res, 200, { text: '' }); // curto demais para ter fala
+    if (bytes.length > 20e6) return send(res, 413, { error: 'áudio grande demais' });
+    const ext = /mp4|aac/.test(body.mime) ? 'mp4' : /ogg/.test(body.mime) ? 'ogg' : 'webm';
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: String(body.mime || 'audio/webm').split(';')[0] }), `fala.${ext}`);
+    form.append('model', 'gpt-4o-mini-transcribe');
+    form.append('language', 'pt');
+    form.append('response_format', 'json');
+    try {
+      const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(60000),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return send(res, 502, { error: `OpenAI: ${j.error?.message || r.status}`.replace(/sk-[\w*.-]+/g, 'sk-…').slice(0, 200) });
+      return send(res, 200, { text: String(j.text || '').trim() });
+    } catch (e) {
+      return send(res, 502, { error: 'não consegui falar com a OpenAI: ' + e.message });
+    }
+  }
+
   // ---------- Cofre de notas (vault.js) ----------
   if (resource === 'vault') {
     if (method === 'GET' && !id) return send(res, 200, { notes: o.vault.all() });

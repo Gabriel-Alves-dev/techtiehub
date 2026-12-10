@@ -171,10 +171,72 @@ function attachMic(box, btn, { onSend } = {}) {
   btn.title = TITLE;
   let rec = null, on = false, base = '', lastHeard = 0, netFails = 0;
   const ui = (listening) => { btn.classList.toggle('listening', listening); btn.title = listening ? 'Ouvindo… clique para parar' : TITLE; };
+  let srv = null; // gravação para transcrever no hub: { stream, ctx, timer, recorder }
   const stop = () => {
     on = false; ui(false);
     const r = rec; rec = null;
     try { r?.abort(); } catch {}
+    stopServer();
+  };
+  // Modo hub: grava o microfone, corta a cada pausa na fala e manda cada trecho ao hub, que transcreve (OpenAI).
+  // Serve onde o serviço de voz do navegador não existe ou está barrado (Brave, Firefox, VPN…).
+  const stopServer = () => {
+    const s = srv; srv = null;
+    if (!s) return;
+    clearInterval(s.timer);
+    try { if (s.recorder.state !== 'inactive') s.recorder.stop(); } catch {}
+    s.stream.getTracks().forEach((t) => t.stop());
+    s.ctx.close().catch(() => {});
+  };
+  const sendClip = async (blob) => {
+    try {
+      const audio = await new Promise((ok, no) => {
+        const fr = new FileReader();
+        fr.onload = () => ok(String(fr.result).split(',')[1]);
+        fr.onerror = no;
+        fr.readAsDataURL(blob);
+      });
+      const { text } = await api('POST', '/api/transcribe', { audio, mime: blob.type }, { quiet: true });
+      if (text) commit(text);
+    } catch (e) {
+      if (e.message === 'nokey') { stop(); toast('Falta a chave da OpenAI: crie a variável OPENAI_API_KEY nas variáveis do escritório'); }
+      else toast('Não consegui transcrever: ' + e.message);
+    }
+  };
+  const beginServer = async () => {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch {
+      stop(); return toast('Permita o uso do microfone no navegador para ditar');
+    }
+    if (!on) return stream.getTracks().forEach((t) => t.stop()); // clicou para parar enquanto pedia a permissão
+    const ctx = new AudioContext();
+    const an = ctx.createAnalyser();
+    an.fftSize = 1024;
+    ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const s = (srv = { stream, ctx, timer: 0, recorder: null });
+    let chunks = [], heard = false, quietSince = 0, startedAt = 0;
+    const newClip = () => {
+      chunks = []; heard = false; quietSince = 0; startedAt = Date.now();
+      const rc = (s.recorder = new MediaRecorder(stream));
+      rc.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+      rc.onstop = () => { if (heard && chunks.length) sendClip(new Blob(chunks, { type: rc.mimeType })); };
+      rc.start();
+    };
+    newClip();
+    s.timer = setInterval(() => {
+      if (srv !== s) return;
+      an.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      const now = Date.now();
+      if (peak > 12) { heard = true; lastHeard = now; quietSince = 0; } else if (!quietSince) quietSince = now;
+      // fim de frase: pausa de ~1,1 s depois de ouvir fala (ou trecho longo demais)
+      if ((heard && quietSince && now - quietSince > 1100) || now - startedAt > 55000) { s.recorder.stop(); newClip(); }
+      else if (!heard && now - lastHeard > 45000) { stop(); toast('Ditado desligado por falta de fala'); }
+    }, 100);
   };
   const commit = (raw) => {
     let t = raw.trim(), cmd = null;
@@ -204,10 +266,12 @@ function attachMic(box, btn, { onSend } = {}) {
       else if (err === 'network') {
         // o Chrome manda o áudio ao serviço de voz do Google; falha rápida costuma ser instabilidade: tenta de novo antes de desistir
         if (++netFails <= 2) return;
-        stop();
-        toast(/Brave|OPR\//.test(navigator.userAgent) || navigator.brave
-          ? 'Este navegador (Brave/Opera) bloqueia o serviço de voz. Use Chrome ou Edge para ditar'
-          : 'Sem acesso ao serviço de voz do navegador (VPN, firewall ou bloqueador podem barrar). Tente Edge ou desligue a VPN');
+        // sem o serviço (Brave, VPN, firewall): passa para a transcrição no hub e lembra da escolha neste navegador
+        try { rec?.abort(); } catch {}
+        rec = null;
+        localStorage.setItem('hub.stt', 'server');
+        toast('Serviço de voz do navegador indisponível: usando a transcrição do hub');
+        beginServer();
       }
       // "no-speech" e "aborted": o onend decide se continua
     };
@@ -222,10 +286,11 @@ function attachMic(box, btn, { onSend } = {}) {
   };
   btn.onclick = () => {
     if (on) return stop();
-    if (!speechAPI()) return toast('Ditado por voz indisponível neste navegador (use Chrome, Edge ou Safari)');
+    const viaHub = !speechAPI() || localStorage.getItem('hub.stt') === 'server';
+    if (viaHub && !navigator.mediaDevices?.getUserMedia) return toast('Ditado por voz indisponível neste navegador');
     base = box.value; on = true; lastHeard = Date.now(); netFails = 0; ui(true);
     box.focus();
-    begin();
+    if (viaHub) beginServer(); else begin();
   };
   return { stop, get listening() { return on; } };
 }
