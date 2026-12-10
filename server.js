@@ -1438,7 +1438,7 @@ http
     res.setHeader('Content-Security-Policy', [
       "default-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com", "font-src https://fonts.gstatic.com",
-      "img-src 'self' data:", "connect-src 'self'",
+      "img-src 'self' data:", "connect-src 'self'", "media-src 'self' blob:",
     ].join('; '));
     if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     const url = new URL(req.url, `http://${req.headers.host}`);
