@@ -341,12 +341,14 @@ const ttsFetch = async (text) => {
   return URL.createObjectURL(await res.blob());
 };
 function playUrl(url, gen) {
-  return new Promise((ok) => {
+  return new Promise((ok, no) => {
     const a = (ttsAudio = new Audio(url));
     const done = () => { URL.revokeObjectURL(url); ok(); };
-    a.onended = a.onerror = done;
+    const fail = (why) => { URL.revokeObjectURL(url); no(new Error(why)); };
+    a.onended = done;
+    a.onerror = () => fail('o navegador não conseguiu tocar o áudio recebido');
     a.onpause = () => { if (gen !== ttsGen) done(); }; // ttsStop() pausa
-    a.play().catch(done);
+    a.play().catch((e) => (gen !== ttsGen ? done() : fail(e.name === 'NotAllowedError' ? 'o navegador bloqueou o som automático: clique no 🔊 da resposta uma vez' : e.message)));
   });
 }
 function playBrowser(text, gen) {
@@ -386,7 +388,7 @@ async function ttsPump() {
       } catch (e) {
         if (gen !== ttsGen) break;
         ttsBrowserOnly = true; // sem chave ou OpenAI fora: usa a voz do navegador até recarregar a página
-        toast(e.message === 'nokey' ? 'Voz de IA precisa da variável OPENAI_API_KEY: usando a voz do navegador' : 'Voz de IA indisponível: usando a voz do navegador');
+        toast(e.message === 'nokey' ? 'Voz de IA precisa da variável OPENAI_API_KEY: usando a voz do navegador' : `Voz de IA indisponível (${e.message}). Usando a voz do navegador`);
       }
     }
     await playBrowser(text, gen);
