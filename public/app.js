@@ -169,7 +169,7 @@ const capFirst = (t, before) => (!before || /[.!?\n]\s*$/.test(before) ? t.charA
 function attachMic(box, btn, { onSend } = {}) {
   const TITLE = 'Falar em vez de digitar (ditado por voz). Diga "vírgula", "ponto final" ou "nova linha" para pontuar; "comando enviar" envia e "comando limpar" apaga.';
   btn.title = TITLE;
-  let rec = null, on = false, base = '', lastHeard = 0;
+  let rec = null, on = false, base = '', lastHeard = 0, netFails = 0;
   const ui = (listening) => { btn.classList.toggle('listening', listening); btn.title = listening ? 'Ouvindo… clique para parar' : TITLE; };
   const stop = () => {
     on = false; ui(false);
@@ -191,7 +191,7 @@ function attachMic(box, btn, { onSend } = {}) {
     const r = (rec = new SR());
     r.lang = 'pt-BR'; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
     r.onresult = (ev) => {
-      lastHeard = Date.now();
+      lastHeard = Date.now(); netFails = 0;
       let fin = '', tmp = '';
       for (let i = ev.resultIndex; i < ev.results.length; i++) { const x = ev.results[i]; if (x.isFinal) fin += x[0].transcript; else tmp += x[0].transcript; }
       if (fin) commit(fin);
@@ -201,7 +201,14 @@ function attachMic(box, btn, { onSend } = {}) {
       const err = ev.error;
       if (err === 'not-allowed' || err === 'service-not-allowed') { stop(); toast('Permita o uso do microfone no navegador para ditar'); }
       else if (err === 'audio-capture') { stop(); toast('Microfone não encontrado'); }
-      else if (err === 'network') { stop(); toast('O serviço de voz do navegador está sem conexão'); }
+      else if (err === 'network') {
+        // o Chrome manda o áudio ao serviço de voz do Google; falha rápida costuma ser instabilidade: tenta de novo antes de desistir
+        if (++netFails <= 2) return;
+        stop();
+        toast(/Brave|OPR\//.test(navigator.userAgent) || navigator.brave
+          ? 'Este navegador (Brave/Opera) bloqueia o serviço de voz. Use Chrome ou Edge para ditar'
+          : 'Sem acesso ao serviço de voz do navegador (VPN, firewall ou bloqueador podem barrar). Tente Edge ou desligue a VPN');
+      }
       // "no-speech" e "aborted": o onend decide se continua
     };
     // o navegador encerra a cada pausa na fala: recomeça sozinho enquanto o botão estiver ligado (e desliga após ~45 s de silêncio)
@@ -216,12 +223,50 @@ function attachMic(box, btn, { onSend } = {}) {
   btn.onclick = () => {
     if (on) return stop();
     if (!speechAPI()) return toast('Ditado por voz indisponível neste navegador (use Chrome, Edge ou Safari)');
-    base = box.value; on = true; lastHeard = Date.now(); ui(true);
+    base = box.value; on = true; lastHeard = Date.now(); netFails = 0; ui(true);
     box.focus();
     begin();
   };
   return { stop, get listening() { return on; } };
 }
+
+// ---------- Leitura em voz alta ----------
+// Usa a síntese de voz do navegador (speechSynthesis, roda no aparelho, sem enviar nada ao hub). Cada resposta do agente
+// ganha um 🔊, e o botão 🔈 da conversa liga a leitura automática das respostas novas (a escolha fica salva).
+const ttsOK = () => 'speechSynthesis' in window;
+const ttsAuto = () => localStorage.getItem('hub.tts') === '1';
+let ttsEl = null; // botão da resposta que está sendo lida
+// tira o que não faz sentido ouvir (código, links, símbolos de Markdown)
+const ttsClean = (t) => String(t).replace(/```[\s\S]*?```/g, ' trecho de código. ').replace(/`([^`]+)`/g, '$1').replace(/https?:\/\/\S+/g, ' link ')
+  .replace(/[*_#>|~]+/g, ' ').replace(/\[\[([^\]|]+)[^\]]*\]\]/g, '$1').replace(/\s+/g, ' ').trim();
+function ttsStop() {
+  if (!ttsOK()) return;
+  speechSynthesis.cancel();
+  ttsEl?.classList.remove('speaking');
+  ttsEl = null;
+}
+function ttsSpeak(text, el) {
+  if (!ttsOK()) return toast('Leitura em voz indisponível neste navegador');
+  ttsStop();
+  const clean = ttsClean(text);
+  if (!clean) return;
+  // o Chrome corta falas longas: lê em pedaços de frases
+  const parts = clean.match(/[^.!?;:]+[.!?;:]*\s*/g) || [clean];
+  const chunks = [];
+  for (const p of parts) (chunks.length && chunks[chunks.length - 1].length + p.length < 180 ? chunks[chunks.length - 1] += p : chunks.push(p));
+  const voices = speechSynthesis.getVoices();
+  const voice = voices.find((v) => /^pt-BR/i.test(v.lang) && /natural|google|online/i.test(v.name)) || voices.find((v) => /^pt-BR/i.test(v.lang)) || voices.find((v) => /^pt/i.test(v.lang));
+  ttsEl = el || null;
+  el?.classList.add('speaking');
+  chunks.forEach((c, i) => {
+    const u = new SpeechSynthesisUtterance(c);
+    u.lang = 'pt-BR'; if (voice) u.voice = voice;
+    if (i === chunks.length - 1) u.onend = u.onerror = () => { if (ttsEl === el) { el?.classList.remove('speaking'); ttsEl = null; } };
+    speechSynthesis.speak(u);
+  });
+}
+if (ttsOK()) speechSynthesis.getVoices(); // algumas versões só carregam a lista depois da primeira chamada
+addEventListener('beforeunload', ttsStop);
 
 // Posição de cada mesa na grade (índice = fileira * colunas + coluna). O usuário arruma em room.slots;
 // mesas sem posição válida (novas, ou fora da grade depois de reduzir as colunas) ocupam a primeira célula livre.
@@ -2297,6 +2342,7 @@ function openProjectWindow(projectId) {
           <button class="danger" data-act="stop" hidden>Parar</button>
           <button data-act="attach" title="Anexar imagem (ou cole um print com Ctrl+V, ou arraste para a janela)">📎</button>
           <button data-act="mic" class="mic">🎤</button>
+          <button data-act="tts" class="mic" title="Ler as respostas em voz alta (automático)">🔈</button>
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
           <span class="spacer"></span>
           <button data-act="reset" title="Compactar a conversa: guarda o essencial na memória e começa uma sessão limpa (menos tokens)">🧹</button>
@@ -2345,7 +2391,16 @@ function openProjectWindow(projectId) {
     };
     sendBtn.onclick = sendMsg;
     win.mic = attachMic(input, win.body.querySelector('[data-act=mic]'), { onSend: sendMsg });
-    win.onClose = () => win.mic.stop(); // fechar a janela desliga o microfone
+    const ttsBtn = win.body.querySelector('[data-act=tts]');
+    const ttsUi = () => { ttsBtn.textContent = ttsAuto() ? '🔊' : '🔈'; ttsBtn.classList.toggle('listening', ttsAuto()); };
+    ttsBtn.onclick = () => {
+      if (!ttsOK()) return toast('Leitura em voz indisponível neste navegador');
+      localStorage.setItem('hub.tts', ttsAuto() ? '0' : '1');
+      if (!ttsAuto()) ttsStop();
+      ttsUi();
+    };
+    ttsUi();
+    win.onClose = () => { win.mic.stop(); ttsStop(); }; // fechar a janela desliga o microfone e a leitura
     input.onkeydown = (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); }
     };
@@ -3267,8 +3322,10 @@ function onChatEvent({ projectId, entry }) {
   if (!box) return;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.querySelector('.chat-empty')?.remove();
-  box.appendChild(chatEntry(entry));
+  const node = chatEntry(entry);
+  box.appendChild(node);
   if (atBottom || entry.role === 'user') box.scrollTop = box.scrollHeight;
+  if (entry.role === 'assistant' && ttsAuto()) ttsSpeak(entry.text, node.querySelector('.msg-tts'));
 }
 
 // markdown mínimo: blocos de código, `código` e **negrito**
@@ -3283,6 +3340,12 @@ function chatEntry(e) {
   const div = document.createElement('div');
   div.className = 'msg msg-' + e.role;
   div.innerHTML = e.role === 'tool' ? '🔧 ' + esc(e.text) : formatText(e.text);
+  if (e.role === 'assistant' && ttsOK()) {
+    const b = document.createElement('button');
+    b.className = 'msg-tts'; b.title = 'Ouvir esta resposta'; b.textContent = '🔊';
+    b.onclick = () => (b.classList.contains('speaking') ? ttsStop() : ttsSpeak(e.text, b));
+    div.appendChild(b);
+  }
   if (e.images?.length) {
     // clicar abre a imagem inteira; se não estiver neste hub (ex.: backup importado), avisa
     const strip = document.createElement('div');
