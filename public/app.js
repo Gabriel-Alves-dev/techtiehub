@@ -315,7 +315,8 @@ const ttsOK = () => 'speechSynthesis' in window || typeof Audio === 'function';
 const ttsAuto = () => localStorage.getItem('hub.tts') === '1';
 const ttsVoice = () => (TTS_VOICES[localStorage.getItem('hub.voice')] ? localStorage.getItem('hub.voice') : 'coral');
 let ttsEl = null; // botão da resposta que está sendo lida
-let ttsQueue = [], ttsBusy = false, ttsGen = 0, ttsAudio = null, ttsBrowserOnly = false;
+let ttsQueue = [], ttsBusy = false, ttsGen = 0, ttsAudios = [], ttsBrowserOnly = false;
+const ttsFast = () => localStorage.getItem('hub.ttsmodel') === 'fast'; // tts-1: mais rápida, menos expressiva
 // tira o que não faz sentido ouvir (código, links, símbolos de Markdown)
 const ttsClean = (t) => String(t).replace(/```[\s\S]*?```/g, ' trecho de código. ').replace(/`([^`]+)`/g, '$1').replace(/https?:\/\/\S+/g, ' link ')
   .replace(/[*_#>|~]+/g, ' ').replace(/\[\[([^\]|]+)[^\]]*\]\]/g, '$1').replace(/\s+/g, ' ').trim();
@@ -324,31 +325,48 @@ function ttsStop() {
   ttsGen++;
   ttsQueue = [];
   if ('speechSynthesis' in window) speechSynthesis.cancel();
-  if (ttsAudio) { ttsAudio.pause(); ttsAudio = null; }
+  // soltar o src fecha a conexão com o hub, que cancela a geração na OpenAI (não gasta com o que não foi ouvido)
+  for (const au of ttsAudios) { au.onerror = au.onended = null; au.pause(); au.removeAttribute('src'); au.load(); au._done?.(); }
+  ttsAudios = [];
   ttsEl?.classList.remove('speaking');
   ttsEl = null;
   ttsBusy = false;
 }
-// frases juntas em pedaços de até `max` caracteres
-function ttsChunks(clean, max) {
+// frases juntas em pedaços: o primeiro curto (a fala começa logo) e os seguintes maiores (menos pedidos)
+function ttsChunks(clean, first = 180, rest = 180) {
   const out = [];
-  for (const p of clean.match(/[^.!?;:]+[.!?;:]*\s*/g) || [clean]) (out.length && out[out.length - 1].length + p.length < max ? out[out.length - 1] += p : out.push(p));
+  for (const p of clean.match(/[^.!?;:]+[.!?;:]*s*/g) || [clean]) {
+    const max = out.length <= 1 ? first : rest;
+    if (out.length && out[out.length - 1].length + p.length < max) out[out.length - 1] += p; else out.push(p);
+  }
   return out;
 }
-const ttsFetch = async (text) => {
-  const res = await fetch('/api/speak', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, voice: ttsVoice() }) });
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'erro');
-  return URL.createObjectURL(await res.blob());
+// O <audio> aponta direto para a rota, que responde em streaming: começa a tocar quando chegam os primeiros bytes
+const ttsAudio = (text) => {
+  const au = new Audio();
+  au.preload = 'auto';
+  au.src = `/api/speak?voice=${ttsVoice()}&fast=${ttsFast() ? 1 : 0}&text=${encodeURIComponent(text)}`;
+  ttsAudios.push(au);
+  return au;
 };
-function playUrl(url, gen) {
+// o <audio> não diz o motivo do erro: pede de novo só o cabeçalho para ler a mensagem do hub
+async function ttsWhy(au) {
+  const c = new AbortController();
+  try {
+    const r = await fetch(au.src, { signal: c.signal });
+    if ((r.headers.get('content-type') || '').includes('json')) return (await r.json()).error;
+  } catch {} finally { c.abort(); }
+  return 'o navegador não conseguiu tocar o áudio recebido';
+}
+// toca um <audio>; onStart roda quando o som começa (o momento de já pedir o próximo)
+function playAudio(au, gen, onStart) {
   return new Promise((ok, no) => {
-    const a = (ttsAudio = new Audio(url));
-    const done = () => { URL.revokeObjectURL(url); ok(); };
-    const fail = (why) => { URL.revokeObjectURL(url); no(new Error(why)); };
-    a.onended = done;
-    a.onerror = () => fail('o navegador não conseguiu tocar o áudio recebido');
-    a.onpause = () => { if (gen !== ttsGen) done(); }; // ttsStop() pausa
-    a.play().catch((e) => (gen !== ttsGen ? done() : fail(e.name === 'NotAllowedError' ? 'o navegador bloqueou o som automático: clique no 🔊 da resposta uma vez' : e.message)));
+    au._done = ok;
+    au.onended = () => { ttsAudios = ttsAudios.filter((x) => x !== au); ok(); };
+    au.onplaying = () => onStart?.();
+    au.onerror = async () => (gen === ttsGen ? no(new Error(await ttsWhy(au))) : ok());
+    au.play().catch((e) => (gen !== ttsGen ? ok()
+      : no(new Error(e.name === 'NotAllowedError' ? 'o navegador bloqueou o som automático: clique no 🔊 da resposta uma vez' : e.message))));
   });
 }
 function playBrowser(text, gen) {
@@ -374,24 +392,27 @@ async function ttsPump() {
     ttsEl?.classList.remove('speaking');
     ttsEl = el || null;
     el?.classList.add('speaking');
+    let rest = text;
     if (ttsVoice() !== 'browser' && !ttsBrowserOnly) {
-      const parts = ttsChunks(text, 600);
-      let next = ttsFetch(parts[0]);
+      const parts = ttsChunks(text, 120, 450);
+      let i = 0;
       try {
-        for (let i = 0; i < parts.length && gen === ttsGen; i++) {
-          const url = await next;
-          if (i + 1 < parts.length) { next = ttsFetch(parts[i + 1]); next.catch(() => {}); } // já busca o próximo enquanto este toca
-          if (gen !== ttsGen) { URL.revokeObjectURL(url); break; }
-          await playUrl(url, gen);
+        let cur = ttsAudio(parts[0]), next = null;
+        for (; i < parts.length && gen === ttsGen; i++) {
+          // só pede o próximo pedaço quando este começa a tocar: se você parar, perde no máximo um
+          await playAudio(cur, gen, () => { if (!next && i + 1 < parts.length && gen === ttsGen) next = ttsAudio(parts[i + 1]); });
+          cur = next || (i + 1 < parts.length && gen === ttsGen ? ttsAudio(parts[i + 1]) : null);
+          next = null;
         }
         continue;
       } catch (e) {
         if (gen !== ttsGen) break;
         ttsBrowserOnly = true; // sem chave ou OpenAI fora: usa a voz do navegador até recarregar a página
+        rest = parts.slice(i).join(' ');
         toast(e.message === 'nokey' ? 'Voz de IA precisa da variável OPENAI_API_KEY: usando a voz do navegador' : `Voz de IA indisponível (${e.message}). Usando a voz do navegador`);
       }
     }
-    await playBrowser(text, gen);
+    await playBrowser(rest, gen);
   }
   if (gen === ttsGen) { ttsEl?.classList.remove('speaking'); ttsEl = null; ttsBusy = false; }
 }
@@ -2484,6 +2505,7 @@ function openProjectWindow(projectId) {
           <button data-act="tts" class="mic" title="Ler as respostas em voz alta (automático)">🔈</button>
           <button data-act="live" class="mic" title="Modo conversa por voz: você fala, o agente responde falando, e a escuta volta sozinha (use fones para não ouvir o eco)">🎧</button>
           <select data-act="voice" class="voice-sel" title="Voz da leitura"></select>
+          <select data-act="ttsmodel" class="voice-sel" title="Qualidade da voz de IA: a rápida (tts-1) começa a falar antes, a expressiva tem sotaque mais natural"><option value="hq">Expressiva</option><option value="fast">Rápida</option></select>
           <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
           <span class="spacer"></span>
           <button data-act="reset" title="Compactar a conversa: guarda o essencial na memória e começa uma sessão limpa (menos tokens)">🧹</button>
@@ -2551,6 +2573,9 @@ function openProjectWindow(projectId) {
     voiceSel.innerHTML = Object.entries(TTS_VOICES).map(([k, n]) => `<option value="${k}">${n}</option>`).join('');
     voiceSel.value = ttsVoice();
     voiceSel.onchange = () => { localStorage.setItem('hub.voice', voiceSel.value); ttsBrowserOnly = false; };
+    const modelSel = win.body.querySelector('[data-act=ttsmodel]');
+    modelSel.value = ttsFast() ? 'fast' : 'hq';
+    modelSel.onchange = () => { localStorage.setItem('hub.ttsmodel', modelSel.value); ttsBrowserOnly = false; };
     // modo conversa: ouve, envia, fala a resposta e volta a ouvir. Só retoma a escuta com o agente parado (ou esperando você) e a fala terminada
     const liveBtn = win.body.querySelector('[data-act=live]');
     const liveOff = () => {

@@ -926,14 +926,18 @@ async function officeApi(req, res, url, o, user) {
   }
 
   // ---------- Voz de IA: texto vira áudio (OpenAI), para ouvir as respostas em vez do robô do navegador ----------
-  // Devolve o MP3 direto; nada é guardado. Mesma chave do ditado.
-  if (resource === 'speak' && method === 'POST') {
+  // GET /api/speak?text=&voice=&fast=: o MP3 sai em streaming, conforme a OpenAI gera, e o <audio> do navegador já começa a tocar.
+  // Se o navegador fechar a conexão (parou a fala), a geração na OpenAI é cancelada. Nada é guardado. Mesma chave do ditado.
+  if (resource === 'speak' && method === 'GET') {
     const key = o.varsFor(null).OPENAI_API_KEY || process.env.OPENAI_API_KEY;
     if (!key) return send(res, 400, { error: 'nokey' });
-    const text = String(body.text || '').trim().slice(0, 4000);
+    const q = url.searchParams;
+    const text = String(q.get('text') || '').trim().slice(0, 4000);
     if (!text) return send(res, 400, { error: 'texto vazio' });
-    const voice = ['alloy', 'ash', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer'].includes(body.voice) ? body.voice : 'coral';
-    // gpt-4o-mini-tts entende instruções de sotaque; se o projeto da chave não tem acesso a ele, cai para o tts-1
+    const voice = ['alloy', 'ash', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer'].includes(q.get('voice')) ? q.get('voice') : 'coral';
+    const abort = new AbortController();
+    res.on('close', () => abort.abort());
+    // gpt-4o-mini-tts: voz expressiva, aceita instrução de sotaque. tts-1: mais rápido ("fast=1"). Um cai para o outro se o projeto não tiver acesso
     const ask = (model) => fetch('https://api.openai.com/v1/audio/speech', {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -941,19 +945,22 @@ async function officeApi(req, res, url, o, user) {
         model, voice, response_format: 'mp3', input: text,
         ...(model === 'gpt-4o-mini-tts' ? { instructions: 'Fale em português do Brasil, com sotaque brasileiro natural, tom simpático e ritmo de conversa.' } : {}),
       }),
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]),
     });
+    const order = q.get('fast') === '1' ? ['tts-1', 'gpt-4o-mini-tts'] : ['gpt-4o-mini-tts', 'tts-1'];
     try {
-      let r = await ask('gpt-4o-mini-tts');
-      if (r.status === 403 || r.status === 404) r = await ask('tts-1');
+      let r = await ask(order[0]);
+      if (r.status === 403 || r.status === 404) r = await ask(order[1]);
       if (!r.ok) {
         const j = await r.json().catch(() => ({}));
         return send(res, 502, { error: `OpenAI: ${j.error?.message || r.status}`.replace(/sk-[\w*.-]+/g, 'sk-…').slice(0, 200) });
       }
-      const audio = Buffer.from(await r.arrayBuffer());
-      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': audio.length, 'Cache-Control': 'no-store' });
-      return res.end(audio);
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+      for await (const chunk of r.body) if (!res.write(chunk)) await new Promise((ok) => res.once('drain', ok));
+      return res.end();
     } catch (e) {
+      if (abort.signal.aborted) return; // o navegador parou a fala
+      if (res.headersSent) return res.end();
       return send(res, 502, { error: 'não consegui falar com a OpenAI: ' + e.message });
     }
   }
