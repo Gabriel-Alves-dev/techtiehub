@@ -188,20 +188,37 @@ function attachMic(box, btn, { onSend, autoSend } = {}) {
     s.stream.getTracks().forEach((t) => t.stop());
     s.ctx.close().catch(() => {});
   };
-  const sendClip = async (blob) => {
-    try {
-      const audio = await new Promise((ok, no) => {
-        const fr = new FileReader();
-        fr.onload = () => ok(String(fr.result).split(',')[1]);
-        fr.onerror = no;
-        fr.readAsDataURL(blob);
-      });
-      const { text } = await api('POST', '/api/transcribe', { audio, mime: blob.type }, { quiet: true });
-      if (text) commit(text);
-    } catch (e) {
-      if (e.message === 'nokey') { stop(); toast('Falta a chave da OpenAI: crie a variável OPENAI_API_KEY nas variáveis do escritório'); }
-      else toast('Não consegui transcrever: ' + e.message);
-    }
+  // Transcrições em fila, uma por vez: o texto entra na ordem em que foi falado, mesmo se um trecho demorar mais que o outro.
+  // Cada trecho tenta até 3 vezes antes de desistir (rede instável não pode custar o que você falou).
+  let sendChain = Promise.resolve(), inflight = 0;
+  const LIVE_SEND_MS = 2500; // modo live: só envia ao agente depois de uma pausa bem maior que a que corta os trechos
+  const sendClip = (blob) => {
+    inflight++;
+    sendChain = sendChain.then(async () => {
+      try {
+        const audio = await new Promise((ok, no) => {
+          const fr = new FileReader();
+          fr.onload = () => ok(String(fr.result).split(',')[1]);
+          fr.onerror = no;
+          fr.readAsDataURL(blob);
+        });
+        for (let tries = 0; ; tries++) {
+          try {
+            const { text } = await api('POST', '/api/transcribe', { audio, mime: blob.type }, { quiet: true });
+            if (text) commit(text);
+            return;
+          } catch (e) {
+            if (e.message === 'nokey' || tries >= 2) throw e;
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        }
+      } catch (e) {
+        if (e.message === 'nokey') { stop(); toast('Falta a chave da OpenAI: crie a variável OPENAI_API_KEY nas variáveis do escritório'); }
+        else toast('Não consegui transcrever um trecho do que você falou (' + e.message + ')');
+      } finally {
+        inflight--;
+      }
+    });
   };
   const beginServer = async () => {
     let stream;
@@ -217,12 +234,14 @@ function attachMic(box, btn, { onSend, autoSend } = {}) {
     ctx.createMediaStreamSource(stream).connect(an);
     const buf = new Uint8Array(an.fftSize);
     const s = (srv = { stream, ctx, timer: 0, recorder: null });
-    let chunks = [], heard = false, quietSince = 0, startedAt = 0;
+    // Cada trecho tem o seu próprio estado: o onstop roda DEPOIS de o trecho seguinte já ter começado,
+    // então ele não pode ler variáveis compartilhadas (foi o que fazia a fala longa perder tudo, menos o último trecho).
+    let clip = null;
     const newClip = () => {
-      chunks = []; heard = false; quietSince = 0; startedAt = Date.now();
+      const c = (clip = { chunks: [], heard: false, startedAt: Date.now(), quietSince: 0 });
       const rc = (s.recorder = new MediaRecorder(stream));
-      rc.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-      rc.onstop = () => { if (heard && chunks.length) sendClip(new Blob(chunks, { type: rc.mimeType })); };
+      rc.ondataavailable = (e) => e.data.size && c.chunks.push(e.data);
+      rc.onstop = () => { if (c.heard && c.chunks.length) sendClip(new Blob(c.chunks, { type: rc.mimeType })); };
       rc.start();
     };
     newClip();
@@ -233,11 +252,19 @@ function attachMic(box, btn, { onSend, autoSend } = {}) {
       for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
       const now = Date.now();
       // em pausa (o agente está respondendo ou falando): ignora o que o microfone pegar, para não ouvir a própria voz da resposta
-      if (paused) { heard = false; quietSince = 0; lastHeard = now; startedAt = now; return; }
-      if (peak > 12) { heard = true; lastHeard = now; quietSince = 0; } else if (!quietSince) quietSince = now;
-      // fim de frase: pausa de ~1,1 s depois de ouvir fala (ou trecho longo demais)
-      if ((heard && quietSince && now - quietSince > 1100) || now - startedAt > 55000) { s.recorder.stop(); newClip(); }
-      else if (!heard && now - lastHeard > (liveMode ? 600000 : 45000)) { stop(); toast('Ditado desligado por falta de fala'); }
+      if (paused) { clip.heard = false; clip.quietSince = 0; lastHeard = now; clip.startedAt = now; return; }
+      if (peak > 8) { clip.heard = true; lastHeard = now; clip.quietSince = 0; } else if (!clip.quietSince) clip.quietSince = now;
+      const quiet = clip.quietSince ? now - clip.quietSince : 0;
+      const long = now - clip.startedAt;
+      // fim de trecho: pausa de ~1,1 s depois de ouvir fala. Trecho longo corta na primeira respiração (não no meio de uma palavra)
+      if ((clip.heard && (quiet > 1100 || (long > 40000 && quiet > 250))) || long > 58000) { s.recorder.stop(); newClip(); }
+      else if (!clip.heard && now - lastHeard > (liveMode ? 600000 : 45000)) { stop(); toast('Ditado desligado por falta de fala'); }
+      // modo live: manda ao agente o que foi falado só quando você parou de verdade e todos os trechos já foram transcritos
+      if (liveMode && autoSend?.() && base.trim() && !inflight && !clip.heard && now - lastHeard > LIVE_SEND_MS) {
+        box.value = base;
+        base = '';
+        onSend?.();
+      }
     }, 100);
   };
   const commit = (raw) => {
@@ -249,7 +276,6 @@ function attachMic(box, btn, { onSend, autoSend } = {}) {
     box.value = base;
     box.dispatchEvent(new Event('input', { bubbles: true }));
     if (cmd === 'enviar') { stop(); onSend?.(); }
-    else if (autoSend?.() && cmd !== 'limpar' && box.value.trim()) { onSend?.(); base = ''; } // modo live: cada frase já vai
   };
   const begin = () => {
     const SR = speechAPI();
